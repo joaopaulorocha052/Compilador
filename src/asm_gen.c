@@ -613,13 +613,17 @@ static void emit_input_function()
 
     emit_operation(ASM_NOP, reg(0), reg(0), reg(0));
 
-    emit_operation(ASM_ADDI, reg(3), reg(0), num(0));
-
+    /* R2 e lido ANTES de zerar R3: com R3[1]=1 o hardware bloqueia a IRQ do
+     * timer, entao a leitura e atomica. Se a preempcao caisse entre
+     * ADDI R3,0 e SW R2, outro processo poderia fazer input() e este
+     * receberia o valor dele (R2 nao faz parte do contexto). */
     int dest_addr_reg = get_new_register();
     emit_operation(ASM_LW, reg(dest_addr_reg), reg(FRAME_POINTER), num(2));
-    
+
     emit_operation(ASM_SW, reg(2), reg(dest_addr_reg), num(0));
-    
+
+    emit_operation(ASM_ADDI, reg(3), reg(0), num(0));
+
     //-----------------------------------------------------------//
     
     emit_lib_func_end();
@@ -864,8 +868,10 @@ static void emit_kernel_exit()
     kernel_op(ASM_ADDI, reg(FIRST_TEMP_REGISTER), reg(0), num(PCB_STATE_TERMINATED));
     kernel_op(ASM_SW,   reg(FIRST_TEMP_REGISTER), reg(KERNEL_REG), num(PCB_STATE));
 
-    /* volta ao SO: mesmo caminho que o tratador de IRQ vai usar */
+    /* volta ao SO: caminho comum da saida e do tratador de IRQ.
+     * R3 e zerado para a configuracao de E/S do processo nao vazar para o SO. */
     kernel_label(LABEL_K_RETURN_OS, "kernel_return_os");
+    kernel_op(ASM_ADDI, reg(3), reg(0), num(0));
     kernel_op(ASM_LW,  reg(RETURN_ADDRESS_POINTER), reg(0), num(KV_OS_RA));
     kernel_op(ASM_ADD, reg(FRAME_POINTER), reg(SAVED_FP_REGISTER), reg(0));
     kernel_op(ASM_JR,  reg(RETURN_ADDRESS_POINTER), num(0), num(0));
@@ -873,10 +879,32 @@ static void emit_kernel_exit()
 
 static void emit_kernel_irq()
 {
-    /* Provisorio: retoma a instrucao interrompida (R27 = PC descartado).
-     * O salvamento de contexto entra no proximo passo. */
+    /* Tratador do timer (vetor 0x11FF -> aqui). Na entrada R27 = PC da
+     * instrucao descartada e todos os outros registradores sao do processo.
+     * Salva o contexto no PCB corrente, marca READY e volta ao SO, para o
+     * qual swRunProcess simplesmente retorna. O timer nao conta na ROM. */
     kernel_label(LABEL_K_IRQ, "kernel_irq");
-    kernel_op(ASM_JR, reg(KERNEL_REG), num(0), num(0));
+
+    const int ptr = FIRST_TEMP_REGISTER;              /* R4 vira ponteiro do PCB */
+    kernel_op(ASM_SW, reg(ptr), reg(0), num(KV_SCRATCH));
+    kernel_op(ASM_LW, reg(ptr), reg(0), num(KV_CURRENT_PCB));
+
+    kernel_op(ASM_SW, reg(KERNEL_REG),             reg(ptr), num(PCB_PC));
+    kernel_op(ASM_SW, reg(3),                      reg(ptr), num(PCB_R3));
+    kernel_op(ASM_SW, reg(FRAME_POINTER),          reg(ptr), num(PCB_FP));
+    kernel_op(ASM_SW, reg(STACK_POINTER),          reg(ptr), num(PCB_SP));
+    kernel_op(ASM_SW, reg(RETURN_ADDRESS_POINTER), reg(ptr), num(PCB_RA));
+    for (int n = FIRST_TEMP_REGISTER + 1; n <= LAST_TEMP_REGISTER; n++)
+        kernel_op(ASM_SW, reg(n), reg(ptr), num(PCB_REG(n)));
+
+    /* R4 original estava no scratch */
+    kernel_op(ASM_LW, reg(KERNEL_REG), reg(0), num(KV_SCRATCH));
+    kernel_op(ASM_SW, reg(KERNEL_REG), reg(ptr), num(PCB_REG(FIRST_TEMP_REGISTER)));
+
+    kernel_op(ASM_ADDI, reg(KERNEL_REG), reg(0), num(PCB_STATE_READY));
+    kernel_op(ASM_SW,   reg(KERNEL_REG), reg(ptr), num(PCB_STATE));
+
+    kernel_op(ASM_JUMP, num(0), num(0), num(LABEL_K_RETURN_OS));
 }
 
 static void emit_kernel_image()
