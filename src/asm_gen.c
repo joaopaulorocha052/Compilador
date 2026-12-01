@@ -5,7 +5,13 @@
 #include "symbol_table.h"
 #include "utils.h"
 
-#define MAX_OPERATION 1000
+#define MAX_OPERATION 1024   /* igual ao tamanho do slot do SO na iram */
+
+/* Numero maximo de labels. Os indices LABEL_STARTUP e LABEL_MAIN ficam
+ * reservados no fim da tabela; os labels do code_gen usam 0..MAX_LABELS-3. */
+#define MAX_LABELS    512
+#define LABEL_STARTUP (MAX_LABELS - 2)
+#define LABEL_MAIN    (MAX_LABELS - 1)
 
 extern HashTable* table;
 extern int compilation_base_address;
@@ -20,11 +26,11 @@ extern int emit_return_mode;   /* -r: main termina com JR RA (processo chamado p
  * O compilador usa R4-R26, o hardware usa R27 (IRQ) e R29/R30/R31. */
 #define SAVED_FP_REGISTER 28
 
-int label_position[32];
+int label_position[MAX_LABELS];
 char current_function_scope[SCOPE_NAME_SIZE] = "global";
 
-int label_frame_offset[32];
-int label_sp[32];
+int label_frame_offset[MAX_LABELS];
+int label_sp[MAX_LABELS];
 
 int call_target[MAX_OPERATION];
 int call_count = 0;
@@ -155,12 +161,25 @@ static int emit_binary_op(ASM_OPERATION asm_op, struct Quadrupla quad)
     return count;
 }
 
+/* Aborta com erro claro se o code_gen gerou mais labels do que a tabela comporta. */
+static void check_label(int label)
+{
+    if (label < 0 || label >= LABEL_STARTUP) {
+        fprintf(stderr,
+            "ERRO FATAL: label %d fora da tabela (maximo %d labels de usuario). "
+            "Aumente MAX_LABELS em asm_gen.c.\n",
+            label, LABEL_STARTUP);
+        exit(1);
+    }
+}
+
 AsmOperation translate_quad(struct Quadrupla quad)
 {
     mem_offset_t temp_offset;
     switch (quad.type)
     {
         case Q_LABEL:
+            check_label(quad.addr1.value.int_num);
             label_position[quad.addr1.value.int_num] = current_list_position;
 
             if (label_frame_offset[quad.addr1.value.int_num] == -1) {
@@ -170,6 +189,7 @@ AsmOperation translate_quad(struct Quadrupla quad)
             break;
         case Q_GOTO: {
             int target_label = quad.addr1.value.int_num;
+            check_label(target_label);
 
             emit_operation(ASM_JUMP, num(0), num(0), num(target_label));
             break;
@@ -427,6 +447,7 @@ AsmOperation translate_quad(struct Quadrupla quad)
             }
 
             int label_number = quad.addr2.value.int_num;
+            check_label(label_number);
 
             emit_operation(ASM_BEQ, reg(temp_reg1), reg(0), num(label_number));
             break;
@@ -778,7 +799,7 @@ void asm_gen(struct QuadrupleList* list)
     current_local_offset = ram_base_address;
     printf("\n\nAsm generator using %d Registers\n\n", MAX_NUM_REGISTER);
 
-    for (int i = 0; i < 32; i++) {
+    for (int i = 0; i < MAX_LABELS; i++) {
         label_frame_offset[i] = -1;
     }
 
@@ -804,8 +825,8 @@ void asm_gen(struct QuadrupleList* list)
     emit_output_function();
     emit_input_function();
 
-    label_position[30] = current_list_position;
-    operation_list[startup_jump_index].operands[2] = num(30);
+    label_position[LABEL_STARTUP] = current_list_position;
+    operation_list[startup_jump_index].operands[2] = num(LABEL_STARTUP);
     struct ListNode* node = global_node;
     int jump_inserted = 0;
     int jump_index = -1;
@@ -824,8 +845,8 @@ void asm_gen(struct QuadrupleList* list)
 
     if (jump_index >= 0) {
         mem_offset_t main_entry = get_symbol_offset(table, "main", "global");
-        label_position[31] = main_entry;
-        operation_list[jump_index].operands[2] = num(31);
+        label_position[LABEL_MAIN] = main_entry;
+        operation_list[jump_index].operands[2] = num(LABEL_MAIN);
     }
     emit_operation(ASM_HALT, reg(0), reg(0), reg(0));
 }

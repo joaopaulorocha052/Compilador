@@ -8,9 +8,9 @@
 
 struct QuadrupleList* quadList;
 
-extern int label_position[32];
+extern int label_position[];
 
-extern int call_target[100];
+extern int call_target[];
 struct QuadrupleList* init_list(){
     struct QuadrupleList* list = malloc(sizeof(struct QuadrupleList));
     list->list = NULL;
