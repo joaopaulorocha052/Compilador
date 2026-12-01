@@ -23,6 +23,7 @@ int compilation_base_address;
 int ram_base_address;
 int emit_low_level_lib;
 int emit_return_mode;
+int emit_kernel;
 extern AsmOperation operation_list[];
 extern int current_list_position;
 extern int label_position[];
@@ -46,13 +47,14 @@ typedef struct opt
 
 
 int main(int argc, char *argv[]){
-    Options options;
+    Options options = {0};
     
     FILE * file;
     quadList = init_list();
     compilation_base_address = 0;
     ram_base_address = 0;
-    emit_return_mode;
+    emit_return_mode = 0;
+    emit_kernel = 0;
 
     if(argc < 2) {
         printf("Uso do programa: %s <arquivo_de_leitura> <-l -> uso do flex>\n", argv[0]);
@@ -85,6 +87,9 @@ int main(int argc, char *argv[]){
         }
         else if(strcmp(argv[i], "--return_mode") == 0 || strcmp(argv[i], "-r") == 0){
             emit_return_mode = 1;
+        }
+        else if(strcmp(argv[i], "--kernel") == 0 || strcmp(argv[i], "-k") == 0){
+            emit_kernel = 1;   /* BIOS: emite kernel + tabela de saltos (exige -b 1000) */
         }
     }
 

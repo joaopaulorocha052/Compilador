@@ -4,27 +4,30 @@
 #include <string.h>
 #include "symbol_table.h"
 #include "utils.h"
+#include "kernel_abi.h"
 
 #define MAX_OPERATION 1024   /* igual ao tamanho do slot do SO na iram */
 
-/* Numero maximo de labels. Os indices LABEL_STARTUP e LABEL_MAIN ficam
- * reservados no fim da tabela; os labels do code_gen usam 0..MAX_LABELS-3. */
-#define MAX_LABELS    512
-#define LABEL_STARTUP (MAX_LABELS - 2)
-#define LABEL_MAIN    (MAX_LABELS - 1)
+/* Numero maximo de labels. Os ultimos indices ficam reservados ao gerador;
+ * os labels do code_gen usam 0..LABEL_FIRST_RESERVED-1. */
+#define MAX_LABELS           512
+#define LABEL_K_RETURN_OS    (MAX_LABELS - 6)   /* kernel (-k): volta ao SO      */
+#define LABEL_K_IRQ          (MAX_LABELS - 5)   /* kernel (-k): tratador de IRQ  */
+#define LABEL_K_EXIT         (MAX_LABELS - 4)   /* kernel (-k): saida de processo*/
+#define LABEL_K_DISPATCH     (MAX_LABELS - 3)   /* kernel (-k): despachante      */
+#define LABEL_STARTUP        (MAX_LABELS - 2)
+#define LABEL_MAIN           (MAX_LABELS - 1)
+#define LABEL_FIRST_RESERVED LABEL_K_RETURN_OS
 
 extern HashTable* table;
 extern int compilation_base_address;
 extern int ram_base_address;
 extern int emit_low_level_lib;
 extern int emit_return_mode;   /* -r: main termina com JR RA (processo chamado pelo SO) */
+extern int emit_kernel;        /* -k: emite o kernel e a tabela de saltos no fim da BIOS */
 
-/* Endereco (na iram) onde o SO carrega o processo e onde swRunProcess salta. */
-#define PROCESS_ENTRY_ADDRESS 1024   /* 0x400 */
-
-/* Registrador reservado para guardar o FP do SO durante a execucao do processo.
- * O compilador usa R4-R26, o hardware usa R27 (IRQ) e R29/R30/R31. */
-#define SAVED_FP_REGISTER 28
+/* O compilador usa R4-R26; R27 e do kernel/IRQ, R28 guarda o FP do SO durante
+ * o processo e R29/R30/R31 sao FP/SP/RA. Ver kernel_abi.h. */
 
 int label_position[MAX_LABELS];
 char current_function_scope[SCOPE_NAME_SIZE] = "global";
@@ -164,11 +167,11 @@ static int emit_binary_op(ASM_OPERATION asm_op, struct Quadrupla quad)
 /* Aborta com erro claro se o code_gen gerou mais labels do que a tabela comporta. */
 static void check_label(int label)
 {
-    if (label < 0 || label >= LABEL_STARTUP) {
+    if (label < 0 || label >= LABEL_FIRST_RESERVED) {
         fprintf(stderr,
             "ERRO FATAL: label %d fora da tabela (maximo %d labels de usuario). "
             "Aumente MAX_LABELS em asm_gen.c.\n",
-            label, LABEL_STARTUP);
+            label, LABEL_FIRST_RESERVED);
         exit(1);
     }
 }
@@ -766,31 +769,144 @@ static void emit_sw_write_ram(){
 static void emit_sw_run_process(){
 
     /*********************** Funcao swRunProcess *********************/
-    /*************************** void swRunProcess(void) ***************************/
-    /* Salta para o processo em PROCESS_ENTRY_ADDRESS como se fosse uma chamada de
-     * funcao. Quando o main do processo (compilado com -r) retorna, o FP do SO e
-     * restaurado e o epilogo padrao devolve o controle a quem chamou. */
+    /*********************** void swRunProcess(int pid) ***********************/
+    /* Executa o processo pid pelo despachante do kernel (ROM, KERNEL_DISPATCH_ADDR).
+     * O PCB do pid ja deve estar preenchido pelo SO. Retorna quando o processo
+     * termina (estado TERMINATED) ou e preemptado (estado READY); o SO le o
+     * estado no PCB para saber qual dos dois. */
 
-    emit_lib_func_start("swRunProcess", NULL, 0);
+    const char* params[] = {"__pid"};
+    emit_lib_func_start("swRunProcess", params, 1);
 
     //------------- Corpo em Assembly da função -----------------//
 
-    /* guarda o FP do frame de swRunProcess (o processo perde o dele) */
+    /* KV_CURRENT_PCB <- PCB_BASE + pid * PCB_WORDS */
+    int pcb_reg = get_new_register();
+    mem_offset_t pid_off = get_symbol_offset(table, "__pid", "swRunProcess");
+    emit_operation(ASM_LW, reg(pcb_reg), reg(FRAME_POINTER), num(pid_off));
+    int words_reg = get_new_register();
+    emit_operation(ASM_ADDI, reg(words_reg), reg(0), num(PCB_WORDS));
+    emit_operation(ASM_MULT, reg(pcb_reg), reg(pcb_reg), reg(words_reg));
+    emit_operation(ASM_ADDI, reg(pcb_reg), reg(pcb_reg), num(PCB_BASE));
+    emit_operation(ASM_SW, reg(pcb_reg), reg(0), num(KV_CURRENT_PCB));
+
+    /* o processo sobrescreve FP; o kernel devolve o controle com R28 intacto */
     emit_operation(ASM_ADD, reg(SAVED_FP_REGISTER), reg(FRAME_POINTER), reg(0));
 
-    /* JAL: grava PC+1 em R31; o prologue do main do processo salva em [FP+1].
+    /* JAL: R31 <- retorno; o despachante guarda R31 em KV_OS_RA.
      * O bin_gen soma compilation_base_address ao alvo, entao subtraimos aqui. */
-    call_target[call_count] = PROCESS_ENTRY_ADDRESS - compilation_base_address;
+    call_target[call_count] = KERNEL_DISPATCH_ADDR - compilation_base_address;
     emit_operation(ASM_JAL, num(0), num(0), num(call_count));
-    operation_list[current_list_position-1].msg = strdup("process");
+    operation_list[current_list_position-1].msg = strdup("kernel_dispatch");
     call_count++;
 
-    /* de volta do processo: restaura o FP */
+    /* de volta do kernel: restaura o FP (o epilogo restaura SP e RA) */
     emit_operation(ASM_ADD, reg(FRAME_POINTER), reg(SAVED_FP_REGISTER), reg(0));
 
     //-----------------------------------------------------------//
 
     emit_lib_func_end();
+}
+
+/****************************** Kernel (-k) ******************************
+ * Rotinas em assembly puro (sem frame e sem get_new_register) emitidas no
+ * fim da BIOS. Usam so R0 + imediato absoluto e o R27 do kernel, para nao
+ * depender de nenhum registrador do processo. Ver kernel_abi.h.
+ *************************************************************************/
+
+static const char* pending_kernel_name = NULL;
+
+/* Marca o inicio de uma rotina; o nome vira comentario da proxima instrucao. */
+static void kernel_label(int label, const char* name)
+{
+    label_position[label] = current_list_position;
+    pending_kernel_name = name;
+}
+
+static void kernel_op(ASM_OPERATION op, AsmOperand a, AsmOperand b, AsmOperand c)
+{
+    emit_operation(op, a, b, c);
+    if (pending_kernel_name) {
+        operation_list[current_list_position-1].msg = strdup(pending_kernel_name);
+        pending_kernel_name = NULL;
+    }
+}
+
+static void emit_kernel_dispatch()
+{
+    /* Entrada: KV_CURRENT_PCB aponta para o PCB; R31 = retorno no SO.
+     * Marca RUNNING, restaura o contexto e salta para o PC salvo. */
+    kernel_label(LABEL_K_DISPATCH, "kernel_dispatch");
+
+    kernel_op(ASM_SW,   reg(RETURN_ADDRESS_POINTER), reg(0), num(KV_OS_RA));
+    kernel_op(ASM_LW,   reg(KERNEL_REG), reg(0), num(KV_CURRENT_PCB));
+    kernel_op(ASM_ADDI, reg(FIRST_TEMP_REGISTER), reg(0), num(PCB_STATE_RUNNING));
+    kernel_op(ASM_SW,   reg(FIRST_TEMP_REGISTER), reg(KERNEL_REG), num(PCB_STATE));
+
+    kernel_op(ASM_LW, reg(3),                      reg(KERNEL_REG), num(PCB_R3));
+    kernel_op(ASM_LW, reg(FRAME_POINTER),          reg(KERNEL_REG), num(PCB_FP));
+    kernel_op(ASM_LW, reg(STACK_POINTER),          reg(KERNEL_REG), num(PCB_SP));
+    kernel_op(ASM_LW, reg(RETURN_ADDRESS_POINTER), reg(KERNEL_REG), num(PCB_RA));
+    for (int n = FIRST_TEMP_REGISTER; n <= LAST_TEMP_REGISTER; n++)
+        kernel_op(ASM_LW, reg(n), reg(KERNEL_REG), num(PCB_REG(n)));
+
+    kernel_op(ASM_LW, reg(KERNEL_REG), reg(KERNEL_REG), num(PCB_PC));
+    kernel_op(ASM_JR, reg(KERNEL_REG), num(0), num(0));
+}
+
+static void emit_kernel_exit()
+{
+    /* O JR RA do main (-r) cai aqui (RA inicial = KERNEL_EXIT_ADDR).
+     * Marca TERMINATED e volta ao SO. */
+    kernel_label(LABEL_K_EXIT, "kernel_exit");
+
+    kernel_op(ASM_LW,   reg(KERNEL_REG), reg(0), num(KV_CURRENT_PCB));
+    kernel_op(ASM_ADDI, reg(FIRST_TEMP_REGISTER), reg(0), num(PCB_STATE_TERMINATED));
+    kernel_op(ASM_SW,   reg(FIRST_TEMP_REGISTER), reg(KERNEL_REG), num(PCB_STATE));
+
+    /* volta ao SO: mesmo caminho que o tratador de IRQ vai usar */
+    kernel_label(LABEL_K_RETURN_OS, "kernel_return_os");
+    kernel_op(ASM_LW,  reg(RETURN_ADDRESS_POINTER), reg(0), num(KV_OS_RA));
+    kernel_op(ASM_ADD, reg(FRAME_POINTER), reg(SAVED_FP_REGISTER), reg(0));
+    kernel_op(ASM_JR,  reg(RETURN_ADDRESS_POINTER), num(0), num(0));
+}
+
+static void emit_kernel_irq()
+{
+    /* Provisorio: retoma a instrucao interrompida (R27 = PC descartado).
+     * O salvamento de contexto entra no proximo passo. */
+    kernel_label(LABEL_K_IRQ, "kernel_irq");
+    kernel_op(ASM_JR, reg(KERNEL_REG), num(0), num(0));
+}
+
+static void emit_kernel_image()
+{
+    if (compilation_base_address != BIOS_BASE_ADDRESS) {
+        fprintf(stderr, "ERRO FATAL: -k exige -b %X (a BIOS ROM comeca em 0x%X).\n",
+                BIOS_BASE_ADDRESS, BIOS_BASE_ADDRESS);
+        exit(1);
+    }
+
+    emit_kernel_dispatch();
+    emit_kernel_exit();
+    emit_kernel_irq();
+
+    if (current_list_position > KERNEL_TABLE_FIRST) {
+        fprintf(stderr,
+            "ERRO FATAL: BIOS + kernel ocupam %d palavras; o maximo antes da "
+            "tabela de saltos e %d.\n", current_list_position, KERNEL_TABLE_FIRST);
+        exit(1);
+    }
+    while (current_list_position < KERNEL_TABLE_FIRST)
+        emit_operation(ASM_NOP, reg(0), reg(0), reg(0));
+
+    /* tabela de saltos: 0x11FD despacho, 0x11FE saida, 0x11FF vetor de IRQ */
+    emit_operation(ASM_JUMP, num(0), num(0), num(LABEL_K_DISPATCH));
+    operation_list[current_list_position-1].msg = strdup("tabela: despachante");
+    emit_operation(ASM_JUMP, num(0), num(0), num(LABEL_K_EXIT));
+    operation_list[current_list_position-1].msg = strdup("tabela: saida");
+    emit_operation(ASM_JUMP, num(0), num(0), num(LABEL_K_IRQ));
+    operation_list[current_list_position-1].msg = strdup("tabela: vetor IRQ");
 }
 
 
@@ -849,4 +965,7 @@ void asm_gen(struct QuadrupleList* list)
         operation_list[jump_index].operands[2] = num(LABEL_MAIN);
     }
     emit_operation(ASM_HALT, reg(0), reg(0), reg(0));
+
+    if (emit_kernel)
+        emit_kernel_image();
 }
